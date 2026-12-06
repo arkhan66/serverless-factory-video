@@ -40,6 +40,40 @@ jobs:
           pip install kaggle==2.2.5 six==1.17.0
           kaggle --version
 
+      - name: Wait for previous Kaggle run to finish
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          # The `concurrency` group only serializes GitHub runs. A run that
+          # exits early (queue fail-fast, cancel, runner loss) leaves its Kaggle
+          # version queued or running, and the next trigger would push a NEW
+          # version of the same kernel on top of it, where it queues behind the
+          # old one. Check Kaggle's real state first and only push when the
+          # kernel is idle.
+          mkdir -p ~/.kaggle
+          echo "{\"username\":\"$KAGGLE_USERNAME\",\"key\":\"$KAGGLE_KEY\"}" > ~/.kaggle/kaggle.json
+          chmod 600 ~/.kaggle/kaggle.json
+
+          MAX_WAIT_MIN=150
+          for ((m=0; m<MAX_WAIT_MIN; m++)); do
+            # `|| true`: a kernel that does not exist yet returns an error,
+            # which must not abort the step (bash -e).
+            PREV=$(kaggle kernels status "$KAGGLE_USERNAME/video-factory-titan" 2>&1 || true)
+            echo "$PREV"
+            if echo "$PREV" | grep -Eqi "queued|running"; then
+              echo "Previous Kaggle run is still active (${m}/${MAX_WAIT_MIN} min). Not pushing yet."
+              sleep 60
+            else
+              echo "No active previous run. Safe to push."
+              exit 0
+            fi
+          done
+          echo "❌ A previous Kaggle run was still queued/running after ${MAX_WAIT_MIN} min."
+          echo "   Not pushing, to avoid stacking another queued version."
+          echo "   Check kaggle.com/code -> Your Work -> Sessions and stop the old session, then re-trigger."
+          exit 1
+
       - name: Build & Push to Kaggle
         env:
           # AUTH
