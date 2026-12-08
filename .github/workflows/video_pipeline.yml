@@ -13,7 +13,11 @@ on:
 # serializes runs; a new trigger waits for the in-flight run to finish rather
 # than stacking another queued push on top of it.
 concurrency:
-  group: kaggle-video-factory
+  # One run at a time PER KAGGLE ACCOUNT. zenith + clear run on the second
+  # account (northlightmedia), half + yield + none on the first. Each account
+  # has its own GPU quota and its own video-factory-titan kernel, so the two
+  # accounts can run side by side without blocking each other.
+  group: kaggle-video-factory-${{ contains(fromJSON('["zenith","clear"]'), github.event.client_payload.youtube_channel) && 'acct2' || 'acct1' }}
   cancel-in-progress: false
 
 jobs:
@@ -40,45 +44,43 @@ jobs:
           pip install kaggle==2.2.5 six==1.17.0
           kaggle --version
 
-      - name: Wait for previous Kaggle run to finish
+      - name: Select Kaggle account for this channel
         env:
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          CHANNEL: ${{ github.event.client_payload.youtube_channel || 'none' }}
+          KAGGLE_USERNAME_1: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY_1: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_USERNAME_2: ${{ secrets.KAGGLE_USERNAME_2 }}
+          KAGGLE_KEY_2: ${{ secrets.KAGGLE_KEY_2 }}
         run: |
-          # The `concurrency` group only serializes GitHub runs. A run that
-          # exits early (queue fail-fast, cancel, runner loss) leaves its Kaggle
-          # version queued or running, and the next trigger would push a NEW
-          # version of the same kernel on top of it, where it queues behind the
-          # old one. Check Kaggle's real state first and only push when the
-          # kernel is idle.
+          # zenith (Zenith Byte) and clear (ClearScope Health) run on the second
+          # Kaggle account (northlightmedia) with its own tokens/logoos/voices
+          # datasets. Every other channel stays on the original account.
+          case "$CHANNEL" in
+            zenith|clear)
+              if [ -z "$KAGGLE_USERNAME_2" ] || [ -z "$KAGGLE_KEY_2" ]; then
+                echo "❌ Channel '$CHANNEL' needs the second Kaggle account, but the"
+                echo "   KAGGLE_USERNAME_2 / KAGGLE_KEY_2 repository secrets are not set."
+                exit 1
+              fi
+              SEL_USER="$KAGGLE_USERNAME_2"; SEL_KEY="$KAGGLE_KEY_2"; SEL_OWNER="northlightmedia" ;;
+            *)
+              SEL_USER="$KAGGLE_USERNAME_1"; SEL_KEY="$KAGGLE_KEY_1"; SEL_OWNER="healthzone" ;;
+          esac
+          echo "::add-mask::$SEL_KEY"
+          # Later steps read these. The Kaggle CLI also picks up
+          # KAGGLE_USERNAME / KAGGLE_KEY from the environment directly.
+          echo "KAGGLE_USERNAME=$SEL_USER" >> "$GITHUB_ENV"
+          echo "KAGGLE_KEY=$SEL_KEY" >> "$GITHUB_ENV"
+          echo "DATASET_OWNER=$SEL_OWNER" >> "$GITHUB_ENV"
           mkdir -p ~/.kaggle
-          echo "{\"username\":\"$KAGGLE_USERNAME\",\"key\":\"$KAGGLE_KEY\"}" > ~/.kaggle/kaggle.json
+          echo "{\"username\":\"$SEL_USER\",\"key\":\"$SEL_KEY\"}" > ~/.kaggle/kaggle.json
           chmod 600 ~/.kaggle/kaggle.json
-
-          MAX_WAIT_MIN=150
-          for ((m=0; m<MAX_WAIT_MIN; m++)); do
-            # `|| true`: a kernel that does not exist yet returns an error,
-            # which must not abort the step (bash -e).
-            PREV=$(kaggle kernels status "$KAGGLE_USERNAME/video-factory-titan" 2>&1 || true)
-            echo "$PREV"
-            if echo "$PREV" | grep -Eqi "queued|running"; then
-              echo "Previous Kaggle run is still active (${m}/${MAX_WAIT_MIN} min). Not pushing yet."
-              sleep 60
-            else
-              echo "No active previous run. Safe to push."
-              exit 0
-            fi
-          done
-          echo "❌ A previous Kaggle run was still queued/running after ${MAX_WAIT_MIN} min."
-          echo "   Not pushing, to avoid stacking another queued version."
-          echo "   Check kaggle.com/code -> Your Work -> Sessions and stop the old session, then re-trigger."
-          exit 1
+          echo "Channel '$CHANNEL' -> Kaggle account '$SEL_USER', datasets '$SEL_OWNER/*'"
 
       - name: Build & Push to Kaggle
         env:
-          # AUTH
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          # AUTH: KAGGLE_USERNAME / KAGGLE_KEY / DATASET_OWNER are set by the
+          # "Select Kaggle account" step (do not override them here).
           
           # PAYLOAD - COMPLETE WITH ALL NEW FIELDS
           USER_MODE: ${{ github.event.client_payload.mode }}
@@ -175,14 +177,27 @@ jobs:
             "is_private": "true",
             "enable_gpu": "true",
             "enable_internet": "true",
-            "dataset_sources": ["healthzone/tokens", "healthzone/logoos", "healthzone/voices"],
+            "dataset_sources": ["'"$DATASET_OWNER"'/tokens", "'"$DATASET_OWNER"'/logoos", "'"$DATASET_OWNER"'/voices"],
             "kernel_sources": [],
             "competition_sources": []
           }' > kernel-metadata.json
 
-          # Push requesting the T4 x2 accelerator. Retry without the flag only
-          # if the CLI rejects it, so the job still runs (worst case on default HW).
-          kaggle kernels push -p . --accelerator NvidiaTeslaT4 || kaggle kernels push -p .
+          # Push requesting the T4 x2 accelerator. Fall back to a plain push only
+          # if the first push did not register a run. A push that uploaded but
+          # exited non-zero would otherwise be pushed AGAIN, and the second
+          # version queues behind the first.
+          if ! kaggle kernels push -p . --accelerator NvidiaTeslaT4; then
+            echo "First push exited non-zero; checking whether Kaggle already registered a run..."
+            sleep 10
+            AFTER=$(kaggle kernels status "$KAGGLE_USERNAME/video-factory-titan" 2>&1 || true)
+            echo "$AFTER"
+            if echo "$AFTER" | grep -Eqi "queued|running"; then
+              echo "Kernel is already active; NOT pushing a second version."
+            else
+              echo "No active run found; retrying push without the accelerator flag."
+              kaggle kernels push -p .
+            fi
+          fi
 
       - name: Wait for Result (Long Polling)
         run: |
@@ -198,7 +213,7 @@ jobs:
           queued_minutes=0
           ever_running=0
           for i in {1..360}; do
-            OUTPUT=$(kaggle kernels status ${{ secrets.KAGGLE_USERNAME }}/video-factory-titan 2>&1)
+            OUTPUT=$(kaggle kernels status "$KAGGLE_USERNAME/video-factory-titan" 2>&1)
             echo "$OUTPUT"
 
             if echo "$OUTPUT" | grep -qi "complete"; then
@@ -240,7 +255,7 @@ jobs:
       - name: Download Output
         continue-on-error: true
         run: |
-          kaggle kernels output ${{ secrets.KAGGLE_USERNAME }}/video-factory-titan -p ./output
+          kaggle kernels output "$KAGGLE_USERNAME/video-factory-titan" -p ./output
           mkdir public_video
           mv ./output/final_video_*.mp4 ./public_video/ || echo "Video likely uploaded to Google Drive directly."
 
