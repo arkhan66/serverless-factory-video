@@ -51,6 +51,10 @@ jobs:
           KAGGLE_KEY_1: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_USERNAME_2: ${{ secrets.KAGGLE_USERNAME_2 }}
           KAGGLE_KEY_2: ${{ secrets.KAGGLE_KEY_2 }}
+          # Optional: which Kaggle user owns the tokens/logoos/voices datasets
+          # for each slot. Set these when you switch a slot to another account.
+          DATASET_OWNER_1: ${{ secrets.KAGGLE_DATASET_OWNER }}
+          DATASET_OWNER_2: ${{ secrets.KAGGLE_DATASET_OWNER_2 }}
         run: |
           # zenith (Zenith Byte) and clear (ClearScope Health) run on the second
           # Kaggle account (northlightmedia) with its own tokens/logoos/voices
@@ -62,9 +66,9 @@ jobs:
                 echo "   KAGGLE_USERNAME_2 / KAGGLE_KEY_2 repository secrets are not set."
                 exit 1
               fi
-              SEL_USER="$KAGGLE_USERNAME_2"; SEL_KEY="$KAGGLE_KEY_2"; SEL_OWNER="northlightmedia" ;;
+              SEL_USER="$KAGGLE_USERNAME_2"; SEL_KEY="$KAGGLE_KEY_2"; SEL_OWNER="${DATASET_OWNER_2:-northlightmedia}" ;;
             *)
-              SEL_USER="$KAGGLE_USERNAME_1"; SEL_KEY="$KAGGLE_KEY_1"; SEL_OWNER="healthzone" ;;
+              SEL_USER="$KAGGLE_USERNAME_1"; SEL_KEY="$KAGGLE_KEY_1"; SEL_OWNER="${DATASET_OWNER_1:-healthzone}" ;;
           esac
           echo "::add-mask::$SEL_KEY"
           # Later steps read these. The Kaggle CLI also picks up
