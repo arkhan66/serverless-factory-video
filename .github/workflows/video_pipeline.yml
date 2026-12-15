@@ -13,11 +13,9 @@ on:
 # serializes runs; a new trigger waits for the in-flight run to finish rather
 # than stacking another queued push on top of it.
 concurrency:
-  # One run at a time PER KAGGLE ACCOUNT. zenith + clear run on the second
-  # account (northlightmedia), half + yield + none on the first. Each account
-  # has its own GPU quota and its own video-factory-titan kernel, so the two
-  # accounts can run side by side without blocking each other.
-  group: kaggle-video-factory-${{ contains(fromJSON('["zenith","clear"]'), github.event.client_payload.youtube_channel) && 'acct2' || 'acct1' }}
+  # One run at a time. Every channel now runs on the second Kaggle account
+  # (KAGGLE_USERNAME_2 / KAGGLE_KEY_2), which has one video-factory-titan kernel.
+  group: kaggle-video-factory-acct2
   cancel-in-progress: false
 
 jobs:
@@ -47,43 +45,33 @@ jobs:
       - name: Select Kaggle account for this channel
         env:
           CHANNEL: ${{ github.event.client_payload.youtube_channel || 'none' }}
-          KAGGLE_USERNAME_1: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY_1: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_USERNAME_2: ${{ secrets.KAGGLE_USERNAME_2 }}
           KAGGLE_KEY_2: ${{ secrets.KAGGLE_KEY_2 }}
-          # Optional: which Kaggle user owns the tokens/logoos/voices datasets
-          # for each slot. Set these when you switch a slot to another account.
-          DATASET_OWNER_1: ${{ secrets.KAGGLE_DATASET_OWNER }}
-          DATASET_OWNER_2: ${{ secrets.KAGGLE_DATASET_OWNER_2 }}
         run: |
-          # zenith (Zenith Byte) and clear (ClearScope Health) run on the second
-          # Kaggle account (northlightmedia) with its own tokens/logoos/voices
-          # datasets. Every other channel stays on the original account.
-          case "$CHANNEL" in
-            zenith|clear)
-              if [ -z "$KAGGLE_USERNAME_2" ] || [ -z "$KAGGLE_KEY_2" ]; then
-                echo "❌ Channel '$CHANNEL' needs the second Kaggle account, but the"
-                echo "   KAGGLE_USERNAME_2 / KAGGLE_KEY_2 repository secrets are not set."
-                exit 1
-              fi
-              SEL_USER="$KAGGLE_USERNAME_2"; SEL_KEY="$KAGGLE_KEY_2"; SEL_OWNER="${DATASET_OWNER_2:-northlightmedia}" ;;
-            *)
-              SEL_USER="$KAGGLE_USERNAME_1"; SEL_KEY="$KAGGLE_KEY_1"; SEL_OWNER="${DATASET_OWNER_1:-healthzone}" ;;
-          esac
+          # Every channel runs on the second Kaggle account (devtechinsights)
+          # with its tokens2 / logoos2 / voices2 datasets. The generator finds
+          # each channel's files by file name anywhere under /kaggle/input, so
+          # all four channels' files just need to be inside those datasets.
+          if [ -z "$KAGGLE_USERNAME_2" ] || [ -z "$KAGGLE_KEY_2" ]; then
+            echo "❌ The KAGGLE_USERNAME_2 / KAGGLE_KEY_2 repository secrets are not set."
+            exit 1
+          fi
+          SEL_USER="$KAGGLE_USERNAME_2"; SEL_KEY="$KAGGLE_KEY_2"
+          DATASETS='["devtechinsights/tokens2", "devtechinsights/logoos2", "devtechinsights/voices2"]'
           echo "::add-mask::$SEL_KEY"
           # Later steps read these. The Kaggle CLI also picks up
           # KAGGLE_USERNAME / KAGGLE_KEY from the environment directly.
           echo "KAGGLE_USERNAME=$SEL_USER" >> "$GITHUB_ENV"
           echo "KAGGLE_KEY=$SEL_KEY" >> "$GITHUB_ENV"
-          echo "DATASET_OWNER=$SEL_OWNER" >> "$GITHUB_ENV"
+          echo "KAGGLE_DATASETS=$DATASETS" >> "$GITHUB_ENV"
           mkdir -p ~/.kaggle
           echo "{\"username\":\"$SEL_USER\",\"key\":\"$SEL_KEY\"}" > ~/.kaggle/kaggle.json
           chmod 600 ~/.kaggle/kaggle.json
-          echo "Channel '$CHANNEL' -> Kaggle account '$SEL_USER', datasets '$SEL_OWNER/*'"
+          echo "Channel '$CHANNEL' -> Kaggle account '$SEL_USER', datasets $DATASETS"
 
       - name: Build & Push to Kaggle
         env:
-          # AUTH: KAGGLE_USERNAME / KAGGLE_KEY / DATASET_OWNER are set by the
+          # AUTH: KAGGLE_USERNAME / KAGGLE_KEY / KAGGLE_DATASETS are set by the
           # "Select Kaggle account" step (do not override them here).
           
           # PAYLOAD - COMPLETE WITH ALL NEW FIELDS
@@ -181,7 +169,7 @@ jobs:
             "is_private": "true",
             "enable_gpu": "true",
             "enable_internet": "true",
-            "dataset_sources": ["'"$DATASET_OWNER"'/tokens", "'"$DATASET_OWNER"'/logoos", "'"$DATASET_OWNER"'/voices"],
+            "dataset_sources": '"$KAGGLE_DATASETS"',
             "kernel_sources": [],
             "competition_sources": []
           }' > kernel-metadata.json
