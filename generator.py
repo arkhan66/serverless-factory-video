@@ -20,6 +20,14 @@ random.seed(int.from_bytes(os.urandom(8), "big") ^ int(time.time() * 1000))
 import concurrent.futures, requests, gc, threading
 from pathlib import Path
 
+# CPU-only mode (set VIDEO_FACTORY_CPU_ONLY=1, which the GitHub workflow injects
+# when it builds the Kaggle script): no GPU is
+# used, clip verification (MiniCPM topic/woman check) is OFF so every
+# downloaded clip is accepted, Resemble Enhance is skipped (raw TTS audio is
+# used), and encoding uses libx264 only. Off by default, so GPU runs and the
+# GitHub workflow are unchanged.
+CPU_ONLY = os.environ.get("VIDEO_FACTORY_CPU_ONLY") == "1"
+
 # ==========================================
 # 1. INSTALLATION
 # ==========================================
@@ -43,6 +51,85 @@ def _ensure_package(module_name, requirement, extra_args=None):
             print(f"  WARNING: could not install {requirement}: {(result.stderr or '')[-300:]}")
             return False
         return True
+
+def _ensure_protobuf_matches_onnx():
+    """Make sure the protobuf this process will import is new enough for onnx.
+
+    Chatterbox imports onnx. Some Kaggle images ship an onnx built against
+    protobuf 6.x next to a protobuf 5.x runtime, and importing onnx then fails
+    with "Detected incompatible Protobuf Gencode/Runtime versions", so no TTS
+    model loads. This must run before anything imports google.protobuf, and it
+    never imports protobuf or onnx itself: an imported protobuf cannot be
+    swapped for a newer one inside the same process.
+    """
+    import importlib.util
+    from importlib.metadata import version as _dist_version
+
+    def _vtuple(text):
+        return tuple(int(p) for p in re.findall(r"\d+", str(text))[:3])
+
+    # 1. Which protobuf version does onnx's generated code require?
+    onnx_spec = importlib.util.find_spec("onnx")
+    if onnx_spec is None or not onnx_spec.submodule_search_locations:
+        print("  protobuf check: onnx not installed; skipping")
+        return
+    pb2_file = Path(list(onnx_spec.submodule_search_locations)[0]) / "onnx_ml_pb2.py"
+    try:
+        pb2_text = pb2_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        print(f"  protobuf check: {pb2_file} not readable; skipping")
+        return
+    m = re.search(r"ValidateProtobufRuntimeVersion\(\s*[\w.]+,\s*(\d+),\s*(\d+),\s*(\d+)", pb2_text)
+    if not m:
+        print("  protobuf check: onnx has no protobuf version requirement; skipping")
+        return
+    needed = tuple(int(x) for x in m.groups())
+
+    # 2. Which protobuf will this process actually import?
+    try:
+        installed = _version_str = _dist_version("protobuf")
+    except Exception:
+        installed = _version_str = "missing"
+    pb_spec = importlib.util.find_spec("google.protobuf")
+    pb_location = pb_spec.origin if pb_spec else "not found"
+    loaded = sys.modules.get("google.protobuf")
+    loaded_version = getattr(loaded, "__version__", None) if loaded else None
+    print(f"  protobuf check: onnx needs >= {'.'.join(map(str, needed))}; "
+          f"installed {_version_str} at {pb_location}; "
+          f"already loaded in this process: {loaded_version or 'no'}")
+
+    if loaded_version and _vtuple(loaded_version) < needed:
+        # Too late to fix in this process. Say so clearly instead of failing
+        # at TTS a few steps later with a confusing onnx error.
+        raise SystemExit(
+            f"protobuf {loaded_version} is already loaded in this session but onnx needs "
+            f">= {'.'.join(map(str, needed))}. Restart the session (Run > Restart & clear "
+            f"cell outputs), then run the setup cell first and the rest again."
+        )
+    if installed != "missing" and _vtuple(installed) >= needed:
+        print("  protobuf check: OK")
+        return
+
+    # 3. Upgrade before anything imports protobuf.
+    requirement = f"protobuf>={'.'.join(map(str, needed))},<{needed[0] + 1}"
+    print(f"  protobuf check: upgrading to {requirement}")
+    result = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", requirement],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"  WARNING: protobuf upgrade failed: {(result.stderr or '').strip()[-300:]}")
+    importlib.invalidate_caches()
+    try:
+        after = _dist_version("protobuf")
+    except Exception:
+        after = "missing"
+    pb_spec = importlib.util.find_spec("google.protobuf")
+    print(f"  protobuf check: now {after} at {pb_spec.origin if pb_spec else 'not found'}"
+          f"{'' if after != 'missing' and _vtuple(after) >= needed else '  <-- STILL TOO OLD'}")
+
+
+# Runs before any package check below, because importing google.generativeai
+# (or anything else that uses protobuf) locks in the protobuf version.
+_ensure_protobuf_matches_onnx()
 
 # A Chatterbox install must not replace Kaggle's preinstalled GPU stack.
 # Its official metadata pins torch/torchaudio 2.6.0, and a normal dependency
@@ -151,6 +238,9 @@ for _module, _requirement in [
     ("bitsandbytes", "bitsandbytes>=0.46.1"),
     ("psutil", "psutil"),
 ]:
+    # decord and bitsandbytes exist only for the GPU clip verifier.
+    if CPU_ONLY and _module in ("decord", "bitsandbytes"):
+        continue
     _ensure_package(_module, _requirement)
 
 # Install Chatterbox's Python-only support packages without dependency
@@ -168,6 +258,27 @@ for _module, _requirement in [
     ("omegaconf", "omegaconf"),
 ]:
     _ensure_package(_module, _requirement, ["--no-deps"])
+
+# Chatterbox is built for diffusers 0.29.0. The check above only installs it
+# when diffusers is missing, but newer Kaggle images ship a newer diffusers
+# that removed names Chatterbox imports (e.g. FLAX_WEIGHTS_NAME), so no TTS
+# model loads. Pin the exact version, as with transformers below.
+_DIFFUSERS_REQUIRED = "0.29.0"
+try:
+    _diffusers_version = _package_version("diffusers")
+except PackageNotFoundError:
+    _diffusers_version = None
+if _diffusers_version != _DIFFUSERS_REQUIRED:
+    print(f"  Pinning diffusers {_diffusers_version or 'missing'} -> {_DIFFUSERS_REQUIRED}")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir",
+         "--no-deps", "--force-reinstall", f"diffusers=={_DIFFUSERS_REQUIRED}"],
+        check=True,
+    )
+    # The check above may already have imported the newer diffusers.
+    for _loaded in list(sys.modules):
+        if _loaded == "diffusers" or _loaded.startswith("diffusers."):
+            del sys.modules[_loaded]
 
 try:
     _package_version("chatterbox-tts")
@@ -261,6 +372,17 @@ _purge_module_tree("transformers", "tokenizers")
 importlib.invalidate_caches()
 from transformers import AutoModel, AutoProcessor, AutoTokenizer  # noqa: F401
 
+# Import Chatterbox once in a separate process now, so a package conflict is
+# reported here with its full error, not as a cut-off line at the TTS step.
+_cb_module = "chatterbox.tts"
+_cb_check = subprocess.run([sys.executable, "-c", f"import {_cb_module}"],
+                           capture_output=True, text=True)
+if _cb_check.returncode == 0:
+    print(f"  Chatterbox import check: OK ({_cb_module})")
+else:
+    _cb_err = "\n".join((_cb_check.stderr or "").strip().splitlines()[-15:])
+    print(f"  WARNING: Chatterbox import check failed ({_cb_module}):\n{_cb_err}")
+
 _ensure_package("resemble_enhance", "resemble-enhance", ["--no-deps"])
 if shutil.which("ffmpeg") is None:
     subprocess.run("apt-get update -qq && apt-get install -qq -y ffmpeg",
@@ -295,15 +417,33 @@ def _has_nvenc():
         shell=True, capture_output=True, text=True)
     return "h264_nvenc" in r.stdout
 
-USE_GPU = _has_nvenc()
+USE_GPU = (not CPU_ONLY) and _has_nvenc()
 _nvenc_runtime_failed = False
+# CPU encodes (clip normalization + final render) use a faster x264 preset in
+# CPU-only mode, and fewer parallel clip workers so ffmpeg jobs do not starve
+# each other on a few cores.
+_CPU_X264_PRESET = "veryfast" if CPU_ONLY else "fast"
+# One shared x264 argument list. In CPU-only mode the rate is capped at the same
+# 10 Mbps as the GPU encoder, so a 30+ minute video stays a manageable size
+# (faster concat copies and YouTube upload) instead of a pure-CRF multi-GB file.
+_CPU_X264_ARGS = ["-c:v", "libx264", "-preset", _CPU_X264_PRESET, "-crf", "18"]
+if CPU_ONLY:
+    _CPU_X264_ARGS += ["-maxrate", "10M", "-bufsize", "16M"]
+# CPU encodes of a 60 s Short or the stream-copy concat of a long video take far
+# longer than the GPU-era fixed timeouts, so scale those in CPU-only mode.
+_CPU_TIMEOUT_X = 6 if CPU_ONLY else 1
+_CLIP_WORKERS = min(20, max(4, (os.cpu_count() or 4) * 2)) if CPU_ONLY else 20
+_NORMALIZE_TIMEOUT = 300 if CPU_ONLY else 120
 print(f"  GPU Encoding: {'h264_nvenc' if USE_GPU else 'libx264 (CPU)'}")
+if CPU_ONLY:
+    print(f"  CPU-only mode: {os.cpu_count()} cores, {_CLIP_WORKERS} clip workers, "
+          "clip verification OFF, Resemble Enhance skipped")
 
 def _enc_args():
     """Return encoder args based on currently usable GPU availability."""
     if USE_GPU and not _nvenc_runtime_failed:
         return ["-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "8M", "-maxrate", "10M", "-bufsize", "16M"]
-    return ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+    return list(_CPU_X264_ARGS)
 
 def _hwaccel_args():
     """Use CUDA input only while the runtime NVENC path is healthy."""
@@ -367,9 +507,17 @@ def _log_resource_snapshot(label=""):
     else:
         gpu_part = "GPU stats unavailable"
     tag = f"[RESOURCE{' ' + label if label else ''}]"
-    print(f"  {tag} {cpu_part} | {gpu_part}")
+    # Periodic lines (no label) also say which pipeline step is current and
+    # for how long, so a stall shows where it is instead of only idle stats.
+    stage_part = ""
+    if not label:
+        minutes = (time.time() - _STAGE_STATE["since"]) / 60
+        stage_part = f" | step: '{_STAGE_STATE['msg']}' for {minutes:.0f} min"
+    print(f"  {tag} {cpu_part} | {gpu_part}{stage_part}")
 
 
+# Last update_status() step, read by the periodic resource line.
+_STAGE_STATE = {"msg": "starting up", "since": time.time()}
 _resource_monitor_stop = threading.Event()
 
 
@@ -1773,11 +1921,14 @@ def _find_verified_normalized_clip(sent, index, orientation, tag=""):
                           f"'{query[:60]}'")
                     continue
 
-                print(f"    {orientation.title()} clip {index}: MiniCPM verification invoked "
-                      f"for query '{query[:60]}'")
-                matches = verify_clip_matches_query(raw, query)
-                print(f"    {orientation.title()} clip {index}: MiniCPM verification "
-                      f"{'PASSED' if matches else 'REJECTED'} for query '{query[:60]}'")
+                if CPU_ONLY:
+                    matches = True  # verification is OFF in CPU-only mode
+                else:
+                    print(f"    {orientation.title()} clip {index}: MiniCPM verification invoked "
+                          f"for query '{query[:60]}'")
+                    matches = verify_clip_matches_query(raw, query)
+                    print(f"    {orientation.title()} clip {index}: MiniCPM verification "
+                          f"{'PASSED' if matches else 'REJECTED'} for query '{query[:60]}'")
                 if not matches:
                     try: os.remove(raw)
                     except OSError: pass
@@ -2105,7 +2256,7 @@ def render_short(short_idx, sentences_slice, audio_path, ass_path, logo_path, ou
         shell=True, capture_output=True, timeout=60)
     if not os.path.exists(visual_path):
         fallback_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path] + _enc_args() + [visual_path]
-        subprocess.run(fallback_cmd, capture_output=True, timeout=60)
+        subprocess.run(fallback_cmd, capture_output=True, timeout=60 * _CPU_TIMEOUT_X)
     if not os.path.exists(visual_path): return False
 
     # Defense in depth: every clip entering the concat list is now padded to
@@ -2131,8 +2282,8 @@ def render_short(short_idx, sentences_slice, audio_path, ass_path, logo_path, ou
         reencoded = f"visual_{tag}_reencoded.mp4"
         subprocess.run(
             ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
-             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-an", reencoded],
-            capture_output=True, timeout=120,
+             "-c:v", "libx264", "-preset", _CPU_X264_PRESET, "-crf", "18", "-an", reencoded],
+            capture_output=True, timeout=120 * _CPU_TIMEOUT_X,
         )
         if os.path.exists(reencoded):
             new_vdur = _probe_short_dur(reencoded)
@@ -2164,7 +2315,7 @@ def render_short(short_idx, sentences_slice, audio_path, ass_path, logo_path, ou
                 f"[1:a]aresample=async=1:min_hard_comp=0.100000:first_pts=0[a]")
         cmd = ["ffmpeg","-y"] + _hwaccel_args() + ["-i",visual_path,"-i",str(audio_path),
             "-filter_complex",filt,"-map","[v]","-map","[a]"] + enc + ["-c:a","aac","-b:a","192k","-shortest",str(out_path)]
-    r = subprocess.run(cmd, capture_output=True, timeout=300)
+    r = subprocess.run(cmd, capture_output=True, timeout=300 * _CPU_TIMEOUT_X)
 
     for p in [list_path, visual_path]:
         if os.path.exists(p): os.remove(p)
@@ -2304,7 +2455,11 @@ def generate_audio(text, ref_audio, out_path):
                     print(f"  TTS: replica {replicas_on_device}/{tts_replicas_per_gpu} loaded on {dev}")
                 except Exception as e:
                     print(f"  TTS: could not load replica {replica_index + 1} on {dev} "
-                          f"({type(e).__name__}: {str(e)[:120]}); continuing without it")
+                          f"({type(e).__name__}: {str(e)[:400]}); continuing without it")
+                    if not models and gpu_index == 0:
+                        import traceback
+                        _tb = traceback.format_exc().strip().splitlines()[-12:]
+                        print("  TTS load traceback (last lines):\n    " + "\n    ".join(_tb))
                     try:
                         with torch.cuda.device(dev) if gpu_count else _nullcontext():
                             torch.cuda.empty_cache()
@@ -2425,6 +2580,15 @@ def generate_audio(text, ref_audio, out_path):
         _log_resource_snapshot("TTS error")
         return False
     _log_resource_snapshot("TTS end")
+
+    # CPU-only mode: Resemble Enhance on CPU is far slower than real time and
+    # its worker timeout would silently fall back to plain resampling for most
+    # chunks, so skip it and use the raw TTS audio. Set
+    # VIDEO_FACTORY_ENHANCE_ON_CPU=1 to run it anyway.
+    if CPU_ONLY and os.environ.get("VIDEO_FACTORY_ENHANCE_ON_CPU") != "1":
+        print("  CPU-only mode: skipping Resemble Enhance; using raw TTS audio")
+        shutil.copy2(str(raw_path), str(out_path))
+        return True
 
     # --- RESEMBLE ENHANCE ---
     print("  Enhancing audio...")
@@ -2837,6 +3001,8 @@ def _load_llava_worker(gpu_index):
 
 def _load_llava():
     global _llava_workers
+    if CPU_ONLY:
+        return  # no verifier in CPU-only mode
     if _llava_workers:
         return
     with _llava_load_lock:
@@ -3083,6 +3249,8 @@ def _verify_clip_matches_query_legacy(clip_path, query, filter_women=True):
 
 def verify_clip_matches_query(clip_path, query, filter_women=True):
     """Verify one clip with MiniCPM-V 4.5; reject every uncertain result."""
+    if CPU_ONLY:
+        return True  # verification is OFF: accept every downloaded clip
     verify_started = time.perf_counter()
     try:
         _load_llava()
@@ -3195,7 +3363,7 @@ def _normalize_clip_with_recovery(raw_path, output_path, duration, vf, label):
     # This is an automatic recovery path, not the normal path. It prevents a
     # transient/unsupported NVENC initialization from discarding every clip
     # that MiniCPM already accepted.
-    encoders.append(("CPU fallback", ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]))
+    encoders.append(("CPU fallback", list(_CPU_X264_ARGS)))
 
     for encoder_name, encoder in encoders:
         cmd = [
@@ -3209,7 +3377,7 @@ def _normalize_clip_with_recovery(raw_path, output_path, duration, vf, label):
             with _gpu_lock if encoder_name == "NVENC" else _nullcontext():
                 result = subprocess.run(
                     cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    text=True, timeout=120
+                    text=True, timeout=_NORMALIZE_TIMEOUT
                 )
         except Exception as e:
             if encoder_name == "NVENC":
@@ -3420,7 +3588,7 @@ def render_video(sentences, audio_path, ass_path, logo_path, out_sub, keep_verif
         600, n * _CLIP_QUERY_ROUNDS * (_CLIP_DOWNLOAD_MAX_SECONDS + 60)
     )
     _phase_started = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_CLIP_WORKERS) as ex:
         futures = {
             ex.submit(process_landscape_clip, (i, sent, None)): i
             for i, sent in enumerate(sentences)
@@ -3524,7 +3692,7 @@ def render_video(sentences, audio_path, ass_path, logo_path, out_sub, keep_verif
         for c in clips:
             if c: f.write(f"file '{c}'\n")
     subprocess.run("ffmpeg -y -f concat -safe 0 -i list.txt -c copy visual.mp4",
-        shell=True, capture_output=True, timeout=60)
+        shell=True, capture_output=True, timeout=900)
     if not os.path.exists("visual.mp4"):
         # Stream-copy concat normally needs no GPU and is nearly instant. If
         # source timestamps/codecs prevent it, fall back to GPU encoding when
@@ -3645,7 +3813,7 @@ def render_video(sentences, audio_path, ass_path, logo_path, out_sub, keep_verif
             "-c:v", "h264_nvenc", "-preset", "p4",
             "-b:v", "8M", "-maxrate", "10M", "-bufsize", "16M",
         ], _nvenc_timeout))
-    encoders.append(("CPU fallback", ["-c:v", "libx264", "-preset", "fast", "-crf", "18"], _cpu_timeout))
+    encoders.append(("CPU fallback", list(_CPU_X264_ARGS), _cpu_timeout))
     print(f"  Final render timeouts: NVENC={_nvenc_timeout}s, CPU={_cpu_timeout}s "
           f"(video ~{_render_seconds:.0f}s)")
 
@@ -3705,6 +3873,9 @@ def render_video(sentences, audio_path, ass_path, logo_path, out_sub, keep_verif
 LOG_BUF = []
 def update_status(progress, message, status="processing", file_url=None):
     print(f"--- {progress}% | {message} ---")
+    _first_line = str(message).splitlines()[0] if str(message) else ""
+    _STAGE_STATE["msg"] = f"{progress}% {_first_line[:60]}"
+    _STAGE_STATE["since"] = time.time()
     LOG_BUF.append(f"[{time.strftime('%H:%M:%S')}] {message}")
     if len(LOG_BUF) > 30: LOG_BUF.pop(0)
     repo, token = os.environ.get('GITHUB_REPOSITORY'), os.environ.get('GITHUB_TOKEN')
@@ -3775,8 +3946,21 @@ _CHANNEL_VOICE_MAP = {
 }
 
 
+def _asset_search_roots():
+    """Folders searched for tokens, logos and voices.
+
+    /kaggle/input on Kaggle, plus any folders in VIDEO_FACTORY_ASSET_DIRS
+    (os.pathsep-separated), which the Colab notebook sets to its Drive folder.
+    """
+    roots = [Path("/kaggle/input")]
+    for extra in os.environ.get("VIDEO_FACTORY_ASSET_DIRS", "").split(os.pathsep):
+        if extra.strip():
+            roots.append(Path(extra.strip()))
+    return [root for root in roots if root.is_dir()]
+
+
 def _find_kaggle_asset(filename):
-    """Locate a brand asset inside /kaggle/input, mirroring token discovery.
+    """Locate a brand asset in the asset folders, mirroring token discovery.
 
     Kaggle mounts each dataset under a slug-derived folder that may differ from
     the raw dataset name, so a recursive scan is the only reliable lookup. Also
@@ -3786,22 +3970,21 @@ def _find_kaggle_asset(filename):
     if not filename:
         return None
 
-    kaggle_input = Path("/kaggle/input")
-    if kaggle_input.is_dir():
+    for root in _asset_search_roots():
         try:
-            for found in kaggle_input.rglob(filename):
+            for found in root.rglob(filename):
                 if found.is_file():
                     print(f"  Asset: found '{filename}' at {found}")
                     return found
         except Exception as e:
-            print(f"  Asset: error scanning /kaggle/input for '{filename}' ({e})")
+            print(f"  Asset: error scanning {root} for '{filename}' ({e})")
 
     local = Path(filename)
     if local.exists():
         print(f"  Asset: found '{filename}' at {local}")
         return local
 
-    print(f"  Asset: '{filename}' not found in /kaggle/input or working dir")
+    print(f"  Asset: '{filename}' not found in {[str(r) for r in _asset_search_roots()]} or working dir")
     return None
 
 
@@ -3834,19 +4017,19 @@ def _download_youtube_token(channel):
         print(f"  YouTube: found token at {kaggle_path}")
         return kaggle_path
 
-    # Robust fallback: recursively search the entire /kaggle/input tree.
-    # Kaggle can mount a dataset under a slug-derived folder that differs from
-    # the raw dataset name, or nest files in subdirectories. A recursive scan
-    # finds the token regardless of how the mount is structured.
+    # Robust fallback: recursively search every asset folder (/kaggle/input,
+    # plus the Colab Drive folder when set). Kaggle can mount a dataset under a
+    # slug-derived folder that differs from the raw dataset name, or nest files
+    # in subdirectories. A recursive scan finds the token regardless.
     kaggle_input = Path("/kaggle/input")
-    if kaggle_input.is_dir():
+    for root in _asset_search_roots():
         try:
-            for found in kaggle_input.rglob(token_filename):
+            for found in root.rglob(token_filename):
                 if found.is_file():
                     print(f"  YouTube: found token at {found}")
                     return found
         except Exception as e:
-            print(f"  YouTube: error scanning /kaggle/input ({e})")
+            print(f"  YouTube: error scanning {root} ({e})")
 
     # Local fallbacks (for testing)
     for local in (Path(token_filename), Path("tokens") / token_filename):
@@ -4228,7 +4411,10 @@ update_status(54, "Processing video...")
 # the verification model into that freed VRAM, once, before any threads exist.
 try:
     _load_llava()
-    print(f"  Qwen verifier workers loaded before rendering: {len(_llava_workers)}")
+    if CPU_ONLY:
+        print("  CPU-only mode: clip verification is OFF; every downloaded clip is accepted")
+    else:
+        print(f"  Qwen verifier workers loaded before rendering: {len(_llava_workers)}")
 except Exception as e:
     print(f"  ERROR: video verification workers failed to load ({str(e)[:120]}); refusing unverified output")
     update_status(0, "Video verification unavailable; render refused", "failed")
@@ -4308,7 +4494,8 @@ if render_video(sentences, audio, ass, logo, o2, keep_verifier=True):
             # and has freed GPU memory.
             try:
                 _load_llava()
-                print(f"  Shorts: verifier reloaded ({len(_llava_workers)} workers)")
+                if not CPU_ONLY:
+                    print(f"  Shorts: verifier reloaded ({len(_llava_workers)} workers)")
             except Exception as e:
                 print(f"  Shorts: verifier reload failed ({e}); shorts will skip clip verification")
 
