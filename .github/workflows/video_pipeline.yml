@@ -154,6 +154,7 @@ jobs:
           os.environ['GITHUB_TOKEN'] = '$GITHUB_TOKEN'
           os.environ['OPENROUTER_API_KEY'] = '$OPENROUTER_KEY'
           os.environ['GROQ_API_KEY'] = '$GROQ_KEY'
+          os.environ['VIDEO_FACTORY_CPU_ONLY'] = '1'
           EOF
           
           # Combine the header (secrets) with the main script
@@ -167,26 +168,24 @@ jobs:
             "language": "python",
             "kernel_type": "script",
             "is_private": "true",
-            "enable_gpu": "true",
+            "enable_gpu": "false",
             "enable_internet": "true",
             "dataset_sources": '"$KAGGLE_DATASETS"',
             "kernel_sources": [],
             "competition_sources": []
           }' > kernel-metadata.json
 
-          # Push requesting the T4 x2 accelerator. Fall back to a plain push only
-          # if the first push did not register a run. A push that uploaded but
-          # exited non-zero would otherwise be pushed AGAIN, and the second
-          # version queues behind the first.
-          if ! kaggle kernels push -p . --accelerator NvidiaTeslaT4; then
-            echo "First push exited non-zero; checking whether Kaggle already registered a run..."
+          # CPU-only run: no accelerator flag and enable_gpu is false. If the push
+          # uploaded but exited non-zero, do not push a second version on top of it.
+          if ! kaggle kernels push -p .; then
+            echo "Push exited non-zero; checking whether Kaggle already registered a run..."
             sleep 10
             AFTER=$(kaggle kernels status "$KAGGLE_USERNAME/video-factory-titan" 2>&1 || true)
             echo "$AFTER"
             if echo "$AFTER" | grep -Eqi "queued|running"; then
               echo "Kernel is already active; NOT pushing a second version."
             else
-              echo "No active run found; retrying push without the accelerator flag."
+              echo "No active run found; retrying push once."
               kaggle kernels push -p .
             fi
           fi
@@ -194,13 +193,12 @@ jobs:
       - name: Wait for Result (Long Polling)
         run: |
           echo "Polling Kaggle (Timeout: 6 Hours)..."
-          # A freshly pushed kernel sits in "queued" until a GPU slot is free.
+          # A freshly pushed kernel sits in "queued" until Kaggle starts it.
           # That is normal for the first few minutes, but if it never leaves the
-          # queue it means the GPU is busy with another session or the weekly
-          # GPU quota is exhausted - in that case polling for 6 hours is
-          # pointless. Bound the time the kernel is allowed to stay queued
-          # WITHOUT ever having started running, and fail fast with a clear
-          # message so the run does not silently hang.
+          # queue (another session of this account is still running, or a
+          # quota is used up) polling for 6 hours is pointless. Bound the time
+          # the kernel is allowed to stay queued WITHOUT ever having started
+          # running, and fail fast with a clear message.
           QUEUE_STALL_LIMIT=25      # minutes allowed in pure-queued state
           queued_minutes=0
           ever_running=0
@@ -222,15 +220,16 @@ jobs:
               queued_minutes=0
               echo "Rendering... (Minute $i/360)"
             elif echo "$OUTPUT" | grep -qi "queued"; then
-              # Still waiting for a GPU slot.
+              # Still waiting for Kaggle to start the run.
               if [ "$ever_running" -eq 0 ]; then
                 queued_minutes=$((queued_minutes + 1))
-                echo "Queued, waiting for a GPU slot... (${queued_minutes}/${QUEUE_STALL_LIMIT} min queued)"
+                echo "Queued, waiting for Kaggle to start the run... (${queued_minutes}/${QUEUE_STALL_LIMIT} min queued)"
                 if [ "$queued_minutes" -ge "$QUEUE_STALL_LIMIT" ]; then
                   echo "❌ Kernel stuck in 'queued' for ${QUEUE_STALL_LIMIT} min without starting."
-                  echo "   Likely cause: a previous GPU session is still running, or the weekly"
-                  echo "   GPU quota is exhausted. Stopping instead of burning the 6h budget."
-                  echo "   Fix: wait for the other session to finish / for quota to reset, then re-trigger."
+                  echo "   Likely cause: another session of this Kaggle account is still running"
+                  echo "   or queued, or the account has hit a quota. Stopping instead of burning"
+                  echo "   the 6h budget."
+                  echo "   Fix: wait for the other session to finish, then re-trigger."
                   exit 1
                 fi
               else
